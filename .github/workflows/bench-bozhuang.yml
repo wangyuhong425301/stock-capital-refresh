@@ -1,0 +1,64 @@
+name: Bench bozhuang scan
+
+# Temporary diagnostic workflow: measures TDX throughput and the real
+# evaluateStock close path on the same US runner class used by
+# refresh-bozhuang-week.yml. Nothing is published.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Private repo ref to benchmark
+        required: true
+        default: main
+      sample:
+        description: Stocks in the sample
+        required: false
+        default: '300'
+      concurrency:
+        description: Worker concurrency (production uses 32)
+        required: false
+        default: '32'
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      TZ: Asia/Shanghai
+    steps:
+      - name: Checkout private repository
+        uses: actions/checkout@v4
+        with:
+          repository: wangyuhong425301/stock-capital-miniprogram
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          ref: ${{ inputs.ref }}
+          path: private
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: private/package-lock.json
+
+      - name: Install dependencies
+        working-directory: private
+        run: npm install --no-audit --no-fund
+
+      - name: Confirm code revision
+        working-directory: private
+        run: |
+          git log --oneline -1
+          node -e "const s=require('fs').readFileSync('server/tdx-stock-kline.js','utf8');console.log('settleOnFirstComplete='+s.includes('settleOnFirstComplete'))"
+
+      - name: Chunk throughput
+        working-directory: private
+        run: node scripts/bench-bozhuang-scan.js --mode=chunks --sample=300 --concurrency=${{ inputs.concurrency }}
+
+      - name: Full close path
+        working-directory: private
+        run: node scripts/bench-bozhuang-scan.js --mode=full --sample=${{ inputs.sample }} --concurrency=${{ inputs.concurrency }}
