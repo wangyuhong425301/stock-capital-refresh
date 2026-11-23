@@ -6,6 +6,11 @@ name: Refresh bozhuang week
 #   1. GitHub 偶尔准时（15:10）时作为第一轮的后备；
 #   2. GitHub 排到晚上（实测 7-9 小时延迟）时作为夜间兜底。
 # workflow 是幂等的：两组今天都已经发布过就只做一次 verify 然后退出。
+#
+# 全市场扫描在美区 runner 上约 12.4 次 TDX 请求/票；单作业 15:02-15:30
+# 只有 20 分钟预算，收盘高峰没有余量（2026-11-23 单作业超时，快照停在
+# 上一交易日）。因此按票池取模切成 6 片并行扫描，再由 publish 作业合并、
+# 过发布闸门后一次性提交。
 on:
   workflow_dispatch:
   schedule:
@@ -18,13 +23,17 @@ concurrency:
   group: refresh-bozhuang-week
   cancel-in-progress: false
 
+env:
+  BOZHUANG_SHARDS: '6'
+
 jobs:
-  refresh:
+  gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     env:
       TZ: Asia/Shanghai
-
+    outputs:
+      skip: ${{ steps.gate.outputs.skip }}
     steps:
       - name: Checkout private repository
         uses: actions/checkout@v4
@@ -32,7 +41,7 @@ jobs:
           repository: wangyuhong425301/stock-capital-miniprogram
           ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
           path: private
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -103,18 +112,100 @@ jobs:
           done
           exit 1
 
-      - name: Refresh close picks
-        if: steps.gate.outputs.skip != 'true'
+  refresh:
+    needs: gate
+    if: needs.gate.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TZ: Asia/Shanghai
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - name: Checkout private repository
+        uses: actions/checkout@v4
+        with:
+          repository: wangyuhong425301/stock-capital-miniprogram
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          path: private
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: private/package-lock.json
+
+      - name: Install dependencies
+        working-directory: private
+        run: npm install --no-audit --no-fund
+
+      - name: Scan shard ${{ matrix.shard }}
         working-directory: private
         run: |
-          # 一轮全市场扫描同时产出博庄周期（周/月/季/年）与 MACD周期
-          # （周/月/季/年）；两组各自过发布闸门，闸门不满足时只保留昨日
-          # 快照，不互相拖挂。
-          node scripts/update-bozhuang-week-picks.js --session=close --concurrency=32
+          node scripts/update-bozhuang-week-picks.js \
+            --session=close \
+            --concurrency=32 \
+            --shard=${{ matrix.shard }}/${{ env.BOZHUANG_SHARDS }} \
+            --output="bozhuang-shard-${{ matrix.shard }}.json"
+
+      - name: Upload shard result
+        uses: actions/upload-artifact@v4
+        with:
+          name: bozhuang-shard-${{ matrix.shard }}
+          path: private/bozhuang-shard-${{ matrix.shard }}.json
+          retention-days: 3
+          if-no-files-found: error
+
+  publish:
+    needs: [gate, refresh]
+    if: always() && needs.gate.outputs.skip != 'true' && needs.refresh.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Asia/Shanghai
+    steps:
+      - name: Checkout private repository
+        uses: actions/checkout@v4
+        with:
+          repository: wangyuhong425301/stock-capital-miniprogram
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          path: private
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: private/package-lock.json
+
+      - name: Install dependencies
+        working-directory: private
+        run: npm install --no-audit --no-fund
+
+      - name: Download shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bozhuang-shard-*
+          path: shards
+          merge-multiple: true
+
+      - name: Merge shards and publish
+        working-directory: private
+        run: |
+          shard_files="$(ls ../shards/bozhuang-shard-*.json | sort -V | paste -sd, -)"
+          echo "merge ${shard_files}"
+          node scripts/update-bozhuang-week-picks.js \
+            --session=close \
+            --merge-shards="$shard_files"
 
       - name: Verify bozhuang publication gate
         id: verify_bozhuang
-        if: always() && steps.gate.outputs.skip != 'true'
+        if: always()
         continue-on-error: true
         working-directory: private
         run: |
@@ -125,7 +216,7 @@ jobs:
 
       - name: Verify yearline publication gate
         id: verify_yearline
-        if: always() && steps.gate.outputs.skip != 'true'
+        if: always()
         continue-on-error: true
         working-directory: private
         run: |
@@ -135,7 +226,7 @@ jobs:
             --session close
 
       - name: Commit and push
-        if: always() && steps.gate.outputs.skip != 'true'
+        if: always()
         working-directory: private
         run: |
           git config user.name "github-actions[bot]"
@@ -184,7 +275,7 @@ jobs:
           done
 
       - name: Fail when a snapshot is stale
-        if: always() && steps.gate.outputs.skip != 'true'
+        if: always()
         run: |
           if [ "${{ steps.verify_bozhuang.outcome }}" != "success" ]; then
             echo "::error::bozhuang week snapshot is not publishable"
