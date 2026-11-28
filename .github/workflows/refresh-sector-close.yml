@@ -84,6 +84,27 @@ jobs:
         working-directory: private
         run: node scripts/update-tdx-sector-short-k.js
 
+      # MACD周期 / 博庄周期四个板块分类的收盘数据：一次扫描同时算两套指标。
+      # 不挂在 gate 的 skip 上：板块基线已发布但这份快照失败时，重跑仍要补齐。
+      # 失败不阻塞板块六周期发布，页面继续用上一交易日快照。
+      - name: Refresh sector period picks (MACD / bozhuang)
+        id: refresh_sector_period
+        continue-on-error: true
+        working-directory: private
+        run: |
+          expected="$(python3 -c "import sys; sys.path.insert(0, 'api'); import tdx_sector; print(tdx_sector.expected_close_trade_date())")"
+          today="$(TZ=Asia/Shanghai date +%F)"
+          if [ "$expected" != "$today" ]; then
+            echo "not a close trading day for the sector period picks; nothing to publish"
+            exit 0
+          fi
+          current="$(node -e "try { process.stdout.write(require('./public/data/sector-period-picks.json').tradeDate || '') } catch (_) {}")"
+          if [ "$current" = "$expected" ]; then
+            echo "sector period picks already current for ${expected}"
+            exit 0
+          fi
+          node scripts/sector-period-picks.js --production --expected-date "$expected"
+
       - name: Refresh home index close snapshot
         id: refresh_home_index_close
         if: github.event_name == 'workflow_dispatch' || github.event.schedule == '2 7 * * 1-5'
@@ -119,6 +140,9 @@ jobs:
             git checkout -- api/tdx-sector-member-map.json || true
           fi
           git add api/tdx-sector-baseline.json
+          if [ "${{ steps.refresh_sector_period.outcome }}" = "success" ]; then
+            git add public/data/sector-period-picks.json
+          fi
           if [ "${{ steps.refresh_home_index_close.outcome }}" = "success" ]; then
             git add public/data/home-index-close.json
           fi
