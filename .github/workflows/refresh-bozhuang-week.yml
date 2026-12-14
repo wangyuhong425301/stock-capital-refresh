@@ -68,6 +68,7 @@ jobs:
           fi
           bozhuang_ok=false
           yearline_ok=false
+          pink_k_ok=false
           if node scripts/verify-bozhuang-week-picks.js \
             --expected-date "$expected" \
             --session close >/dev/null 2>&1; then
@@ -78,8 +79,13 @@ jobs:
             --session close >/dev/null 2>&1; then
             yearline_ok=true
           fi
-          echo "bozhuang=${bozhuang_ok} yearline=${yearline_ok}"
-          if [ "$bozhuang_ok" = true ] && [ "$yearline_ok" = true ]; then
+          if node scripts/verify-pink-k-period-picks.js \
+            --expected-date "$expected" \
+            --session close >/dev/null 2>&1; then
+            pink_k_ok=true
+          fi
+          echo "bozhuang=${bozhuang_ok} yearline=${yearline_ok} pinkK=${pink_k_ok}"
+          if [ "$bozhuang_ok" = true ] && [ "$yearline_ok" = true ] && [ "$pink_k_ok" = true ]; then
             echo "close picks already published for ${expected}"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -225,6 +231,17 @@ jobs:
             --expected-date "$expected" \
             --session close
 
+      - name: Verify pink K period publication gate
+        id: verify_pink_k
+        if: always()
+        continue-on-error: true
+        working-directory: private
+        run: |
+          expected="$(node -e "process.stdout.write(require('./scripts/update-band-strategy-picks').expectedBandTradeDate())")"
+          node scripts/verify-pink-k-period-picks.js \
+            --expected-date "$expected" \
+            --session close
+
       - name: Commit and push
         if: always()
         working-directory: private
@@ -246,6 +263,15 @@ jobs:
             fi
             if [ -d public/data/yearline-watch ]; then
               git add public/data/yearline-watch
+            fi
+            added=true
+          fi
+          if [ "${{ steps.verify_pink_k.outcome }}" = "success" ]; then
+            if [ -e public/data/pink-k-period-picks.json ]; then
+              git add public/data/pink-k-period-picks.json
+            fi
+            if [ -d public/data/pink-k-period ]; then
+              git add public/data/pink-k-period
             fi
             added=true
           fi
