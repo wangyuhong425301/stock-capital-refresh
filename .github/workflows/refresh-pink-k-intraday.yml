@@ -132,9 +132,12 @@ jobs:
       - name: Scan shard ${{ matrix.shard }}
         working-directory: private
         run: |
+          force_flag=""
+          if [ -n "${{ inputs.trade_date }}" ]; then force_flag="--force"; fi
           node scripts/update-pink-k-period-intraday.js \
             --slot=${{ inputs.slot }} \
             --trade-date=${{ needs.gate.outputs.expected }} \
+            $force_flag \
             --concurrency=32 \
             --shard=${{ matrix.shard }}/${{ env.PINK_K_SHARDS }} \
             --output="pink-k-intraday-shard-${{ matrix.shard }}.json"
@@ -186,9 +189,12 @@ jobs:
         run: |
           shard_files="$(ls ../shards/pink-k-intraday-shard-*.json | sort -V | paste -sd, -)"
           echo "merge ${shard_files}"
+          force_flag=""
+          if [ -n "${{ inputs.trade_date }}" ]; then force_flag="--force"; fi
           node scripts/update-pink-k-period-intraday.js \
             --slot=${{ inputs.slot }} \
             --trade-date=${{ needs.gate.outputs.expected }} \
+            $force_flag \
             --merge-shards="$shard_files"
 
       - name: Verify pink K intraday publication gate
