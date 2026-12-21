@@ -1,0 +1,218 @@
+name: Refresh pink K intraday
+
+# 粉色K<30周期 盘中快照（11:35 午间 / 14:30 尾盘前）。由 VPS cron 准点
+# dispatch（deploy/vps/install-cron.sh），不依赖延迟数小时的 GitHub schedule。
+# 全市场 5 周期扫描按票池取模切 6 片并行，合并后单独写
+# public/data/pink-k-period-intraday.json；不动收盘档与历史交易日文件。
+on:
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: 'Refresh slot (midday or afternoon)'
+        required: true
+        type: choice
+        options:
+          - midday
+          - afternoon
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refresh-pink-k-intraday
+  cancel-in-progress: false
+
+env:
+  PINK_K_SHARDS: '6'
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TZ: Asia/Shanghai
+    outputs:
+      skip: ${{ steps.gate.outputs.skip }}
+      expected: ${{ steps.gate.outputs.expected }}
+    steps:
+      - name: Checkout private repository
+        uses: actions/checkout@v4
+        with:
+          repository: wangyuhong425301/stock-capital-miniprogram
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          path: private
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: private/package-lock.json
+
+      - name: Install dependencies
+        working-directory: private
+        run: npm install --no-audit --no-fund
+
+      - name: Check trading day and existing intraday publication
+        id: gate
+        working-directory: private
+        run: |
+          slot="${{ inputs.slot }}"
+          case "$slot" in
+            midday|afternoon) ;;
+            *)
+              echo "invalid slot: $slot"
+              exit 1
+              ;;
+          esac
+          expected="$(node -e "process.stdout.write(require('./scripts/update-band-strategy-picks').expectedBandTradeDate())")"
+          today="$(date +%F)"
+          echo "expected=${expected} today=${today} slot=${slot}"
+          echo "expected=${expected}" >> "$GITHUB_OUTPUT"
+          if [ "$expected" != "$today" ]; then
+            echo "not a trading day for the intraday session; nothing to publish"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if node scripts/verify-pink-k-period-picks.js \
+            --intraday --expected-date "$expected" --session "$slot" >/dev/null 2>&1; then
+            echo "pink-k intraday already published for ${expected} ${slot}"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+  refresh:
+    needs: gate
+    if: needs.gate.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TZ: Asia/Shanghai
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - name: Checkout private repository
+        uses: actions/checkout@v4
+        with:
+          repository: wangyuhong425301/stock-capital-miniprogram
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          path: private
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: private/package-lock.json
+
+      - name: Install dependencies
+        working-directory: private
+        run: npm install --no-audit --no-fund
+
+      - name: Scan shard ${{ matrix.shard }}
+        working-directory: private
+        run: |
+          node scripts/update-pink-k-period-intraday.js \
+            --slot=${{ inputs.slot }} \
+            --trade-date=${{ needs.gate.outputs.expected }} \
+            --concurrency=32 \
+            --shard=${{ matrix.shard }}/${{ env.PINK_K_SHARDS }} \
+            --output="pink-k-intraday-shard-${{ matrix.shard }}.json"
+
+      - name: Upload shard result
+        uses: actions/upload-artifact@v4
+        with:
+          name: pink-k-intraday-shard-${{ matrix.shard }}
+          path: private/pink-k-intraday-shard-${{ matrix.shard }}.json
+          retention-days: 3
+          if-no-files-found: error
+
+  publish:
+    needs: [gate, refresh]
+    if: always() && needs.gate.outputs.skip != 'true' && needs.refresh.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Asia/Shanghai
+    steps:
+      - name: Checkout private repository
+        uses: actions/checkout@v4
+        with:
+          repository: wangyuhong425301/stock-capital-miniprogram
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          path: private
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: private/package-lock.json
+
+      - name: Install dependencies
+        working-directory: private
+        run: npm install --no-audit --no-fund
+
+      - name: Download shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pink-k-intraday-shard-*
+          path: shards
+          merge-multiple: true
+
+      - name: Merge shards and publish intraday snapshot
+        working-directory: private
+        run: |
+          shard_files="$(ls ../shards/pink-k-intraday-shard-*.json | sort -V | paste -sd, -)"
+          echo "merge ${shard_files}"
+          node scripts/update-pink-k-period-intraday.js \
+            --slot=${{ inputs.slot }} \
+            --trade-date=${{ needs.gate.outputs.expected }} \
+            --merge-shards="$shard_files"
+
+      - name: Verify pink K intraday publication gate
+        id: verify_pink_k_intraday
+        if: always()
+        continue-on-error: true
+        working-directory: private
+        run: |
+          expected="${{ needs.gate.outputs.expected }}"
+          node scripts/verify-pink-k-period-picks.js \
+            --intraday --expected-date "$expected" --session "${{ inputs.slot }}"
+
+      - name: Commit and push
+        if: steps.verify_pink_k_intraday.outcome == 'success'
+        working-directory: private
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/data/pink-k-period-intraday.json
+          if git diff --cached --quiet; then
+            echo "no intraday pick changes"
+            exit 0
+          fi
+          git commit -m "chore: refresh pink-k intraday snapshot (${{ inputs.slot }})"
+          if ! git diff --quiet; then
+            git status --porcelain
+            git stash push --include-untracked --message "uncommitted intraday output"
+          fi
+          for attempt in 1 2 3; do
+            if git pull --rebase origin main && git push origin HEAD:main; then
+              exit 0
+            fi
+            git rebase --abort || true
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep 15
+          done
+
+      - name: Fail when intraday snapshot is not publishable
+        if: steps.verify_pink_k_intraday.outcome != 'success'
+        run: |
+          echo "::error::pink-k intraday snapshot is not publishable"
+          exit 1
