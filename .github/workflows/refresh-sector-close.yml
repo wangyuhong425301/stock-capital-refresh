@@ -26,7 +26,7 @@ jobs:
           repository: wangyuhong425301/stock-capital-miniprogram
           ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
           path: private
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -60,8 +60,8 @@ jobs:
         working-directory: private
         run: |
           for attempt in 1 2 3; do
-            if python3 scripts/generate-tdx-sector-baseline.py; then exit 0; fi
-            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            if python3 scripts/generate-tdx-sector-baseline.py > /tmp/sector-baseline.log 2>&1; then exit 0; fi
+            if [ "$attempt" -eq 3 ]; then tail -n 30 /tmp/sector-baseline.log; exit 1; fi
             echo "Tongdaxin close bars are not ready; retrying in 3 minutes ($attempt/3)"
             sleep 180
           done
@@ -71,8 +71,8 @@ jobs:
         working-directory: private
         run: |
           for attempt in 1 2; do
-            if python3 scripts/generate-tdx-sector-members.py; then exit 0; fi
-            if [ "$attempt" -eq 2 ]; then exit 1; fi
+            if python3 scripts/generate-tdx-sector-members.py > /tmp/sector-members.log 2>&1; then exit 0; fi
+            if [ "$attempt" -eq 2 ]; then tail -n 30 /tmp/sector-members.log; exit 1; fi
             echo "Tongdaxin member snapshot refresh failed; retrying in 1 minute"
             sleep 60
           done
@@ -82,7 +82,13 @@ jobs:
         if: steps.gate.outputs.skip != 'true' && (github.event_name == 'workflow_dispatch' || github.event.schedule == '2 7 * * 1-5')
         continue-on-error: true
         working-directory: private
-        run: node scripts/update-tdx-sector-short-k.js
+        run: |
+          if node scripts/update-tdx-sector-short-k.js > /tmp/sector-short-k.log 2>&1; then
+            echo "sector member short-K snapshot refreshed"
+          else
+            tail -n 30 /tmp/sector-short-k.log
+            exit 1
+          fi
 
       # 首页指数 30分K<30 关联个股快照：不挂在 gate 的 skip 上，板块已发布
       # 但这份快照缺失/落后时重跑仍会补齐；成员快照日期不对则保持原文件。
@@ -107,7 +113,12 @@ jobs:
             echo "index 30m low snapshot already current for ${expected}"
             exit 0
           fi
-          node scripts/generate-index-30m-low.js
+          if node scripts/generate-index-30m-low.js > /tmp/index-30m-low.log 2>&1; then
+            echo "index 30m low snapshot refreshed"
+          else
+            tail -n 30 /tmp/index-30m-low.log
+            exit 1
+          fi
 
       # MACD周期 / 博庄周期四个板块分类的收盘数据：一次扫描同时算两套指标。
       # 不挂在 gate 的 skip 上：板块基线已发布但这份快照失败时，重跑仍要补齐。
@@ -128,7 +139,12 @@ jobs:
             echo "sector period picks already current for ${expected}"
             exit 0
           fi
-          node scripts/sector-period-picks.js --production --expected-date "$expected"
+          if node scripts/sector-period-picks.js --production --expected-date "$expected" > /tmp/sector-period.log 2>&1; then
+            echo "sector period picks refreshed"
+          else
+            tail -n 30 /tmp/sector-period.log
+            exit 1
+          fi
 
       - name: Refresh home index close snapshot
         id: refresh_home_index_close
@@ -137,8 +153,8 @@ jobs:
         working-directory: private
         run: |
           for attempt in 1 2 3; do
-            if node scripts/generate-home-index-close.js; then exit 0; fi
-            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            if node scripts/generate-home-index-close.js > /tmp/home-index-close.log 2>&1; then exit 0; fi
+            if [ "$attempt" -eq 3 ]; then tail -n 30 /tmp/home-index-close.log; exit 1; fi
             echo "Home index close snapshot is not ready; retrying in 30 seconds"
             sleep 30
           done
@@ -148,7 +164,12 @@ jobs:
         working-directory: private
         run: |
           expected_close_date="$(python3 -c "import sys; sys.path.insert(0, 'api'); import tdx_sector; print(tdx_sector.expected_close_trade_date())")"
-          node scripts/verify-tdx-sector-publication.js --expected-date "$expected_close_date"
+          if node scripts/verify-tdx-sector-publication.js --expected-date "$expected_close_date" > /tmp/verify-sector.log 2>&1; then
+            echo "sector close snapshot verified"
+          else
+            tail -n 30 /tmp/verify-sector.log
+            exit 1
+          fi
 
       # 板块与波段分开提交：波段是全市场扫描（实测 15-25 分钟），以前放在
       # 同一个 commit 里会把已经算好的板块收盘快照一直压在本地，页面只能
@@ -193,7 +214,13 @@ jobs:
         id: refresh_band_close
         continue-on-error: true
         working-directory: private
-        run: node scripts/update-band-strategy-picks.js --latest-only --session=close --full --skip-if-complete
+        run: |
+          if node scripts/update-band-strategy-picks.js --latest-only --session=close --full --skip-if-complete > /tmp/band-close.log 2>&1; then
+            echo "band close snapshot refreshed"
+          else
+            tail -n 30 /tmp/band-close.log
+            exit 1
+          fi
 
       - name: Verify band close snapshot
         id: verify_band_close
@@ -202,7 +229,12 @@ jobs:
         working-directory: private
         run: |
           expected_band_date="$(node -e "process.stdout.write(require('./scripts/update-band-strategy-picks').expectedBandTradeDate())")"
-          node scripts/verify-band-strategy-publication.js --expected-date "$expected_band_date" --session close
+          if node scripts/verify-band-strategy-publication.js --expected-date "$expected_band_date" --session close > /tmp/band-verify.log 2>&1; then
+            echo "band close snapshot verified"
+          else
+            tail -n 30 /tmp/band-verify.log
+            exit 1
+          fi
 
       - name: Commit band close snapshot
         working-directory: private
@@ -242,17 +274,24 @@ jobs:
           git fetch origin main
           git checkout -f -B review-snapshot-patch origin/main
           expected_review_date="$(node scripts/verify-market-review-publication.js --print-expected-date)"
-          node scripts/patch-market-review-stock-k-snapshot.js --expected-date "$expected_review_date" | tee patch.log
-          if grep -q '^patched=1' patch.log; then
-            git add public/data/market-review.json public/data/market-review-summary.json public/data/market-review-summary-lite.json public/data/market-review-catalog.json
-            if git diff --cached --quiet; then exit 0; fi
-            git commit -m "chore: patch market review close K snapshot"
-            for attempt in 1 2 3; do
-              if git pull --rebase origin main && git push origin HEAD:main; then exit 0; fi
-              git rebase --abort || true
-              if [ "$attempt" -eq 3 ]; then exit 1; fi
-              sleep 15
-            done
+          if node scripts/patch-market-review-stock-k-snapshot.js --expected-date "$expected_review_date" > patch.log 2>&1; then
+            if grep -q '^patched=1' patch.log; then
+              echo "review close K snapshot patched"
+              git add public/data/market-review.json public/data/market-review-summary.json public/data/market-review-summary-lite.json public/data/market-review-catalog.json
+              if git diff --cached --quiet; then exit 0; fi
+              git commit -m "chore: patch market review close K snapshot"
+              for attempt in 1 2 3; do
+                if git pull --rebase origin main && git push origin HEAD:main; then exit 0; fi
+                git rebase --abort || true
+                if [ "$attempt" -eq 3 ]; then exit 1; fi
+                sleep 15
+              done
+            else
+              echo "review close K snapshot already current"
+            fi
+          else
+            tail -n 30 patch.log
+            exit 1
           fi
 
       - name: Report refresh failure

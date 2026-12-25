@@ -22,6 +22,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: refresh-pink-k-intraday
@@ -134,20 +135,25 @@ jobs:
         run: |
           force_flag=""
           if [ -n "${{ inputs.trade_date }}" ]; then force_flag="--force"; fi
-          node scripts/update-pink-k-period-intraday.js \
+          if node scripts/update-pink-k-period-intraday.js \
             --slot=${{ inputs.slot }} \
             --trade-date=${{ needs.gate.outputs.expected }} \
             $force_flag \
             --concurrency=32 \
             --shard=${{ matrix.shard }}/${{ env.PINK_K_SHARDS }} \
-            --output="pink-k-intraday-shard-${{ matrix.shard }}.json"
+            --output="pink-k-intraday-shard-${{ matrix.shard }}.json" > /tmp/pink-scan.log 2>&1; then
+            echo "shard ${{ matrix.shard }} scanned"
+          else
+            tail -n 30 /tmp/pink-scan.log
+            exit 1
+          fi
 
       - name: Upload shard result
         uses: actions/upload-artifact@v4
         with:
           name: pink-k-intraday-shard-${{ matrix.shard }}
           path: private/pink-k-intraday-shard-${{ matrix.shard }}.json
-          retention-days: 3
+          retention-days: 1
           if-no-files-found: error
 
   publish:
@@ -164,7 +170,7 @@ jobs:
           repository: wangyuhong425301/stock-capital-miniprogram
           ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
           path: private
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -188,14 +194,18 @@ jobs:
         working-directory: private
         run: |
           shard_files="$(ls ../shards/pink-k-intraday-shard-*.json | sort -V | paste -sd, -)"
-          echo "merge ${shard_files}"
           force_flag=""
           if [ -n "${{ inputs.trade_date }}" ]; then force_flag="--force"; fi
-          node scripts/update-pink-k-period-intraday.js \
+          if node scripts/update-pink-k-period-intraday.js \
             --slot=${{ inputs.slot }} \
             --trade-date=${{ needs.gate.outputs.expected }} \
             $force_flag \
-            --merge-shards="$shard_files"
+            --merge-shards="$shard_files" > /tmp/pink-merge.log 2>&1; then
+            echo "merged pink-k intraday snapshot"
+          else
+            tail -n 30 /tmp/pink-merge.log
+            exit 1
+          fi
 
       - name: Verify pink K intraday publication gate
         id: verify_pink_k_intraday
@@ -204,8 +214,13 @@ jobs:
         working-directory: private
         run: |
           expected="${{ needs.gate.outputs.expected }}"
-          node scripts/verify-pink-k-period-picks.js \
-            --intraday --expected-date "$expected" --session "${{ inputs.slot }}"
+          if node scripts/verify-pink-k-period-picks.js \
+            --intraday --expected-date "$expected" --session "${{ inputs.slot }}" > /tmp/pink-verify.log 2>&1; then
+            echo "pink-k intraday snapshot verified"
+          else
+            tail -n 30 /tmp/pink-verify.log
+            exit 1
+          fi
 
       - name: Commit and push
         if: steps.verify_pink_k_intraday.outcome == 'success'
@@ -231,6 +246,20 @@ jobs:
             if [ "$attempt" -eq 3 ]; then exit 1; fi
             sleep 15
           done
+
+      - name: Delete shard artifacts
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name | startswith("pink-k-intraday-shard-")) | .id' \
+            | while read -r artifact_id; do
+                if [ -n "$artifact_id" ]; then
+                  gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/${artifact_id}" > /dev/null && echo "deleted artifact ${artifact_id}"
+                fi
+              done
 
       - name: Fail when intraday snapshot is not publishable
         if: steps.verify_pink_k_intraday.outcome != 'success'

@@ -39,7 +39,7 @@ jobs:
           repository: wangyuhong425301/stock-capital-miniprogram
           ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
           path: private
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Refresh market review
         id: refresh
@@ -70,7 +70,7 @@ jobs:
           expected_market_review_date="$(node scripts/verify-market-review-publication.js --print-expected-date)"
           if [ "$market_review_session" = "close" ]; then
             guard_result="$(node scripts/market-review-close-guard.js --wait --skip-if-complete --expected-date "$expected_market_review_date")"
-            echo "$guard_result"
+            echo "close guard: $(printf '%s\n' "$guard_result" | head -n 1)"
             if echo "$guard_result" | grep -qx 'skip=1'; then
               echo "session=close" >> "$GITHUB_OUTPUT"
               exit 0
@@ -79,14 +79,14 @@ jobs:
           max_attempts=5
           if [ "$market_review_session" = "close" ]; then max_attempts=20; fi
           for attempt in $(seq 1 "$max_attempts"); do
-            if node scripts/update-market-review.js \
+            if node scripts/update-market-review.js > /tmp/market-review.log 2>&1 \
               && node scripts/verify-market-review-publication.js \
                 --expected-date "$expected_market_review_date" \
-                --session "$market_review_session"; then
+                --session "$market_review_session" >> /tmp/market-review.log 2>&1; then
               echo "session=$market_review_session" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            if [ "$attempt" -eq "$max_attempts" ]; then exit 1; fi
+            if [ "$attempt" -eq "$max_attempts" ]; then tail -n 30 /tmp/market-review.log; exit 1; fi
             echo "Market review refresh/publication validation failed; retrying in 60 seconds ($attempt/$max_attempts)"
             sleep 60
           done

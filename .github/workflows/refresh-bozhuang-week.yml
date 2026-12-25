@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: refresh-bozhuang-week
@@ -152,18 +153,23 @@ jobs:
       - name: Scan shard ${{ matrix.shard }}
         working-directory: private
         run: |
-          node scripts/update-bozhuang-week-picks.js \
+          if node scripts/update-bozhuang-week-picks.js \
             --session=close \
             --concurrency=32 \
             --shard=${{ matrix.shard }}/${{ env.BOZHUANG_SHARDS }} \
-            --output="bozhuang-shard-${{ matrix.shard }}.json"
+            --output="bozhuang-shard-${{ matrix.shard }}.json" > /tmp/bozhuang-scan.log 2>&1; then
+            echo "shard ${{ matrix.shard }} scanned"
+          else
+            tail -n 30 /tmp/bozhuang-scan.log
+            exit 1
+          fi
 
       - name: Upload shard result
         uses: actions/upload-artifact@v4
         with:
           name: bozhuang-shard-${{ matrix.shard }}
           path: private/bozhuang-shard-${{ matrix.shard }}.json
-          retention-days: 3
+          retention-days: 1
           if-no-files-found: error
 
   publish:
@@ -180,7 +186,7 @@ jobs:
           repository: wangyuhong425301/stock-capital-miniprogram
           ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
           path: private
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -204,10 +210,14 @@ jobs:
         working-directory: private
         run: |
           shard_files="$(ls ../shards/bozhuang-shard-*.json | sort -V | paste -sd, -)"
-          echo "merge ${shard_files}"
-          node scripts/update-bozhuang-week-picks.js \
+          if node scripts/update-bozhuang-week-picks.js \
             --session=close \
-            --merge-shards="$shard_files"
+            --merge-shards="$shard_files" > /tmp/bozhuang-merge.log 2>&1; then
+            echo "merged bozhuang close snapshot"
+          else
+            tail -n 30 /tmp/bozhuang-merge.log
+            exit 1
+          fi
 
       - name: Verify bozhuang publication gate
         id: verify_bozhuang
@@ -216,9 +226,14 @@ jobs:
         working-directory: private
         run: |
           expected="$(node -e "process.stdout.write(require('./scripts/update-band-strategy-picks').expectedBandTradeDate())")"
-          node scripts/verify-bozhuang-week-picks.js \
+          if node scripts/verify-bozhuang-week-picks.js \
             --expected-date "$expected" \
-            --session close
+            --session close > /tmp/bozhuang-verify.log 2>&1; then
+            echo "bozhuang week snapshot verified"
+          else
+            tail -n 30 /tmp/bozhuang-verify.log
+            exit 1
+          fi
 
       - name: Verify yearline publication gate
         id: verify_yearline
@@ -227,9 +242,14 @@ jobs:
         working-directory: private
         run: |
           expected="$(node -e "process.stdout.write(require('./scripts/update-band-strategy-picks').expectedBandTradeDate())")"
-          node scripts/verify-yearline-watch-picks.js \
+          if node scripts/verify-yearline-watch-picks.js \
             --expected-date "$expected" \
-            --session close
+            --session close > /tmp/yearline-verify.log 2>&1; then
+            echo "yearline watch snapshot verified"
+          else
+            tail -n 30 /tmp/yearline-verify.log
+            exit 1
+          fi
 
       - name: Verify pink K period publication gate
         id: verify_pink_k
@@ -238,9 +258,14 @@ jobs:
         working-directory: private
         run: |
           expected="$(node -e "process.stdout.write(require('./scripts/update-band-strategy-picks').expectedBandTradeDate())")"
-          node scripts/verify-pink-k-period-picks.js \
+          if node scripts/verify-pink-k-period-picks.js \
             --expected-date "$expected" \
-            --session close
+            --session close > /tmp/pink-close-verify.log 2>&1; then
+            echo "pink K period snapshot verified"
+          else
+            tail -n 30 /tmp/pink-close-verify.log
+            exit 1
+          fi
 
       - name: Commit and push
         if: always()
@@ -299,6 +324,20 @@ jobs:
             if [ "$attempt" -eq 3 ]; then exit 1; fi
             sleep 15
           done
+
+      - name: Delete shard artifacts
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.name | startswith("bozhuang-shard-")) | .id' \
+            | while read -r artifact_id; do
+                if [ -n "$artifact_id" ]; then
+                  gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/${artifact_id}" > /dev/null && echo "deleted artifact ${artifact_id}"
+                fi
+              done
 
       - name: Fail when a snapshot is stale
         if: always()
