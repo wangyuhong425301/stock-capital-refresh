@@ -70,6 +70,7 @@ jobs:
           bozhuang_ok=false
           yearline_ok=false
           pink_k_ok=false
+          strategy_ok=false
           if node scripts/verify-bozhuang-week-picks.js \
             --expected-date "$expected" \
             --session close >/dev/null 2>&1; then
@@ -85,8 +86,13 @@ jobs:
             --session close >/dev/null 2>&1; then
             pink_k_ok=true
           fi
-          echo "bozhuang=${bozhuang_ok} yearline=${yearline_ok} pinkK=${pink_k_ok}"
-          if [ "$bozhuang_ok" = true ] && [ "$yearline_ok" = true ] && [ "$pink_k_ok" = true ]; then
+          if node scripts/verify-strategy-picks.js \
+            --expected-date "$expected" \
+            --session close >/dev/null 2>&1; then
+            strategy_ok=true
+          fi
+          echo "bozhuang=${bozhuang_ok} yearline=${yearline_ok} pinkK=${pink_k_ok} strategy=${strategy_ok}"
+          if [ "$bozhuang_ok" = true ] && [ "$yearline_ok" = true ] && [ "$pink_k_ok" = true ] && [ "$strategy_ok" = true ]; then
             echo "close picks already published for ${expected}"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -267,6 +273,22 @@ jobs:
             exit 1
           fi
 
+      - name: Verify strategy picks publication gate
+        id: verify_strategy
+        if: always()
+        continue-on-error: true
+        working-directory: private
+        run: |
+          expected="$(node -e "process.stdout.write(require('./scripts/update-band-strategy-picks').expectedBandTradeDate())")"
+          if node scripts/verify-strategy-picks.js \
+            --expected-date "$expected" \
+            --session close > /tmp/strategy-verify.log 2>&1; then
+            echo "strategy picks snapshot verified"
+          else
+            tail -n 30 /tmp/strategy-verify.log
+            exit 1
+          fi
+
       - name: Commit and push
         if: always()
         working-directory: private
@@ -297,6 +319,12 @@ jobs:
             fi
             if [ -d public/data/pink-k-period ]; then
               git add public/data/pink-k-period
+            fi
+            added=true
+          fi
+          if [ "${{ steps.verify_strategy.outcome }}" = "success" ]; then
+            if [ -e public/data/strategy-picks.json ]; then
+              git add public/data/strategy-picks.json
             fi
             added=true
           fi
@@ -348,5 +376,13 @@ jobs:
           fi
           if [ "${{ steps.verify_yearline.outcome }}" != "success" ]; then
             echo "::error::yearline watch snapshot is not publishable"
+            exit 1
+          fi
+          if [ "${{ steps.verify_pink_k.outcome }}" != "success" ]; then
+            echo "::error::pink K period snapshot is not publishable"
+            exit 1
+          fi
+          if [ "${{ steps.verify_strategy.outcome }}" != "success" ]; then
+            echo "::error::strategy picks snapshot is not publishable"
             exit 1
           fi
