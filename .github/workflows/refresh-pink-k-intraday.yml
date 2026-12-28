@@ -3,7 +3,7 @@ name: Refresh pink K intraday
 # 粉色K<30周期 盘中快照（11:35 午间 / 14:30 尾盘前）。由 VPS cron 准点
 # dispatch（deploy/vps/install-cron.sh），不依赖延迟数小时的 GitHub schedule。
 # 全市场 5 周期扫描按票池取模切 6 片并行，合并后单独写
-# public/data/pink-k-period-intraday.json；不动收盘档与历史交易日文件。
+# 同一轮扫描生成盘中快照；历史交易日只保留正式收盘档。
 on:
   workflow_dispatch:
     inputs:
@@ -91,8 +91,19 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          if [ -z "$requested" ]; then
+            now="$(date +%H%M)"
+            if { [ "$slot" = midday ] && { [ "$now" -lt 1130 ] || [ "$now" -ge 1300 ]; }; } ||
+              { [ "$slot" = afternoon ] && { [ "$now" -lt 1430 ] || [ "$now" -ge 1500 ]; }; }; then
+              echo "outside intraday capture window; nothing to publish"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
           if node scripts/verify-pink-k-period-picks.js \
-            --intraday --expected-date "$expected" --session "$slot" >/dev/null 2>&1; then
+            --intraday --expected-date "$expected" --session "$slot" >/dev/null 2>&1 && \
+            node scripts/verify-strategy-picks.js --intraday --require-complete \
+            --expected-date "$expected" --session "$slot" >/dev/null 2>&1; then
             echo "pink-k intraday already published for ${expected} ${slot}"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -139,20 +150,28 @@ jobs:
             --slot=${{ inputs.slot }} \
             --trade-date=${{ needs.gate.outputs.expected }} \
             $force_flag \
+            --with-strategy \
             --concurrency=32 \
             --shard=${{ matrix.shard }}/${{ env.PINK_K_SHARDS }} \
             --output="pink-k-intraday-shard-${{ matrix.shard }}.json" > /tmp/pink-scan.log 2>&1; then
             echo "shard ${{ matrix.shard }} scanned"
           else
-            tail -n 30 /tmp/pink-scan.log
+            echo "intraday shard scan failed"
             exit 1
           fi
+
+      - name: Encrypt shard transport
+        working-directory: private
+        env:
+          SHARD_ENCRYPTION_KEY: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+        run: |
+          node scripts/crypt-pick-shard.js encrypt "pink-k-intraday-shard-${{ matrix.shard }}.json" "pink-k-intraday-shard-${{ matrix.shard }}.enc"
 
       - name: Upload shard result
         uses: actions/upload-artifact@v4
         with:
           name: pink-k-intraday-shard-${{ matrix.shard }}
-          path: private/pink-k-intraday-shard-${{ matrix.shard }}.json
+          path: private/pink-k-intraday-shard-${{ matrix.shard }}.enc
           retention-days: 1
           if-no-files-found: error
 
@@ -190,6 +209,15 @@ jobs:
           path: shards
           merge-multiple: true
 
+      - name: Decrypt shard transport
+        working-directory: private
+        env:
+          SHARD_ENCRYPTION_KEY: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+        run: |
+          for shard in ../shards/pink-k-intraday-shard-*.enc; do
+            node scripts/crypt-pick-shard.js decrypt "$shard" "${shard%.enc}.json"
+          done
+
       - name: Merge shards and publish intraday snapshot
         working-directory: private
         run: |
@@ -200,10 +228,11 @@ jobs:
             --slot=${{ inputs.slot }} \
             --trade-date=${{ needs.gate.outputs.expected }} \
             $force_flag \
+            --with-strategy \
             --merge-shards="$shard_files" > /tmp/pink-merge.log 2>&1; then
             echo "merged pink-k intraday snapshot"
           else
-            tail -n 30 /tmp/pink-merge.log
+            echo "intraday shard merge failed"
             exit 1
           fi
 
@@ -218,22 +247,40 @@ jobs:
             --intraday --expected-date "$expected" --session "${{ inputs.slot }}" > /tmp/pink-verify.log 2>&1; then
             echo "pink-k intraday snapshot verified"
           else
-            tail -n 30 /tmp/pink-verify.log
+            echo "pink K verification failed"
+            exit 1
+          fi
+
+      - name: Verify strategy intraday publication
+        id: verify_strategy
+        if: always()
+        continue-on-error: true
+        working-directory: private
+        run: |
+          if node scripts/verify-strategy-picks.js --intraday --expected-date "${{ needs.gate.outputs.expected }}" --session "${{ inputs.slot }}" >/tmp/strategy-verify.log 2>&1; then
+            echo "strategy intraday snapshot verified"
+          else
+            echo "strategy intraday snapshot unavailable"
             exit 1
           fi
 
       - name: Commit and push
-        if: steps.verify_pink_k_intraday.outcome == 'success'
+        if: steps.verify_pink_k_intraday.outcome == 'success' || steps.verify_strategy.outcome == 'success'
         working-directory: private
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add public/data/pink-k-period-intraday.json
+          if [ "${{ steps.verify_pink_k_intraday.outcome }}" = "success" ]; then
+            git add public/data/pink-k-period-intraday.json
+          fi
+          if [ "${{ steps.verify_strategy.outcome }}" = "success" ]; then
+            git add public/data/strategy-picks-intraday.json
+          fi
           if git diff --cached --quiet; then
             echo "no intraday pick changes"
             exit 0
           fi
-          git commit -m "chore: refresh pink-k intraday snapshot (${{ inputs.slot }})"
+          git commit -m "chore: refresh intraday snapshots (${{ inputs.slot }})"
           if ! git diff --quiet; then
             git status --porcelain
             git stash push --include-untracked --message "uncommitted intraday output"
@@ -260,6 +307,15 @@ jobs:
                   gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/${artifact_id}" > /dev/null && echo "deleted artifact ${artifact_id}"
                 fi
               done
+
+      - name: Check strategy completion for retry
+        if: always()
+        working-directory: private
+        run: |
+          if ! node scripts/verify-strategy-picks.js --intraday --require-complete --expected-date "${{ needs.gate.outputs.expected }}" --session "${{ inputs.slot }}" >/dev/null 2>&1; then
+            echo "::error::strategy intraday pending; next scheduled retry will check again"
+            exit 1
+          fi
 
       - name: Fail when intraday snapshot is not publishable
         if: steps.verify_pink_k_intraday.outcome != 'success'
