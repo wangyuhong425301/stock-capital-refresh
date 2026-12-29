@@ -220,6 +220,7 @@ jobs:
             --session=close \
             --merge-shards="$shard_files" > /tmp/bozhuang-merge.log 2>&1; then
             echo "merged bozhuang close snapshot"
+            grep -E "strategy picks|flowRealtimeFallback" /tmp/bozhuang-merge.log | tail -n 5 || true
           else
             tail -n 30 /tmp/bozhuang-merge.log
             exit 1
@@ -285,6 +286,9 @@ jobs:
             --session close > /tmp/strategy-verify.log 2>&1; then
             echo "strategy picks snapshot verified"
           else
+            if [ -f /tmp/bozhuang-merge.log ]; then
+              grep -E "strategy picks|flowRealtimeFallback" /tmp/bozhuang-merge.log | tail -n 5 || true
+            fi
             tail -n 30 /tmp/strategy-verify.log
             exit 1
           fi
